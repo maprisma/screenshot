@@ -190,16 +190,91 @@ impl AppPrefs {
     }
 }
 
+/// Acquire an exclusive advisory flock on `<path>.lock` while running `f`.
+pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    use std::os::unix::io::AsRawFd;
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing parent directory"))?;
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock_path = dir.join(format!(
+        ".{}.lock",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    // SAFETY: `lock_file` holds a valid open file descriptor for the duration of this scope.
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let res = f();
+    // SAFETY: unlocking the same valid descriptor before drop.
+    unsafe {
+        let _ = libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+    }
+    res
+}
+
 pub fn load_prefs_from(path: &Path) -> AppPrefs {
     let Ok(bytes) = std::fs::read(path) else {
         return AppPrefs::default();
     };
-    let mut prefs: AppPrefs = serde_json::from_slice(&bytes).unwrap_or_default();
-    prefs.corners = maprisma_kit::corners::normalize(&prefs.corners).into();
-    prefs.skin = maprisma_kit::skin::normalize(&prefs.skin).into();
-    prefs.max_history = prefs.max_history.clamp(5, 200);
-    if !DELAY_OPTIONS.contains(&prefs.delay_secs) {
-        prefs.delay_secs = 0;
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+        return AppPrefs::default();
+    };
+    let mut prefs = AppPrefs::default();
+    if let Some(s) = map.get("language").and_then(Value::as_str)
+        && (s == "auto" || i18n::LANGUAGES.contains(&s))
+    {
+        prefs.language = s.to_string();
+    }
+    if let Some(s) = map.get("ocr_language").and_then(Value::as_str)
+        && ocr::is_valid_lang_spec(s)
+    {
+        prefs.ocr_language = s.to_string();
+    }
+    if let Some(n) = map.get("delay_secs").and_then(Value::as_u64)
+        && let Ok(sec) = u8::try_from(n)
+        && DELAY_OPTIONS.contains(&sec)
+    {
+        prefs.delay_secs = sec;
+    }
+    if let Some(b) = map.get("auto_copy_image").and_then(Value::as_bool) {
+        prefs.auto_copy_image = b;
+    }
+    if let Some(b) = map.get("auto_copy_ocr").and_then(Value::as_bool) {
+        prefs.auto_copy_ocr = b;
+    }
+    if let Some(b) = map.get("hide_on_capture").and_then(Value::as_bool) {
+        prefs.hide_on_capture = b;
+    }
+    if let Some(n) = map.get("max_history").and_then(Value::as_u64) {
+        prefs.max_history = (n as usize).clamp(5, 200);
+    }
+    if let Some(s) = map.get("corners").and_then(Value::as_str) {
+        prefs.corners = maprisma_kit::corners::normalize(s).into();
+    }
+    if let Some(s) = map.get("skin").and_then(Value::as_str) {
+        prefs.skin = maprisma_kit::skin::normalize(s).into();
+    }
+    if let Some(b) = map.get("ask_ai_enabled").and_then(Value::as_bool) {
+        prefs.ask_ai_enabled = b;
+    }
+    if let Some(s) = map.get("save_dir").and_then(Value::as_str) {
+        prefs.save_dir = Some(s.to_string());
+    }
+    if let Some(v) = map.get("window_size") {
+        prefs.window_size = Some(v.clone());
+    }
+    if let Some(v) = map.get("window_position") {
+        prefs.window_position = Some(v.clone());
     }
     prefs
 }
@@ -209,9 +284,11 @@ pub fn load_prefs() -> AppPrefs {
 }
 
 pub fn save_prefs_to(path: &Path, prefs: &AppPrefs) -> std::io::Result<()> {
-    let json = serde_json::to_vec_pretty(prefs)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    write_atomic_mode(path, &json, Some(0o600))
+    with_file_lock(path, || {
+        let json = serde_json::to_vec_pretty(prefs)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        write_atomic_mode(path, &json, Some(0o600))
+    })
 }
 
 pub fn save_prefs(prefs: &AppPrefs) -> std::io::Result<()> {
@@ -221,15 +298,17 @@ pub fn save_prefs(prefs: &AppPrefs) -> std::io::Result<()> {
 /// Save a single top-level key in settings.json without clobbering other fields.
 pub fn save_pref_key(key: &str, value: Value) -> std::io::Result<()> {
     let path = prefs_path();
-    let mut obj = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    obj.insert(key.to_string(), value);
-    let data = serde_json::to_vec_pretty(&Value::Object(obj))
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    write_atomic_mode(&path, &data, Some(0o600))
+    with_file_lock(&path, || {
+        let mut obj = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert(key.to_string(), value);
+        let data = serde_json::to_vec_pretty(&Value::Object(obj))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        write_atomic_mode(&path, &data, Some(0o600))
+    })
 }
 
 #[cfg(test)]
@@ -268,6 +347,26 @@ mod tests {
         assert_eq!(loaded.max_history, 5);
         assert_eq!(loaded.skin, "native");
         assert_eq!(loaded.corners, "desktop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_bad_single_field_preserves_other_valid_fields() {
+        let dir = std::env::temp_dir().join(format!("maprisma-screenshot-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"delay_secs": "not-a-number", "ocr_language": "deu", "skin": "cozy", "auto_copy_image": false}"#,
+        )
+        .unwrap();
+
+        let loaded = load_prefs_from(&path);
+        assert_eq!(loaded.delay_secs, 0);
+        assert_eq!(loaded.ocr_language, "deu");
+        assert_eq!(loaded.skin, "cozy");
+        assert!(!loaded.auto_copy_image);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_ENTRY_OCR_BYTES: usize = 128 * 1024;
 const SLURP_TIMEOUT: Duration = Duration::from_secs(120);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
 const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -81,14 +82,69 @@ impl ScreenshotHistory {
 
     pub fn save_to(&self, dir: &Path) -> std::io::Result<()> {
         let path = dir.join("history.json");
-        let json = serde_json::to_vec_pretty(self)
+        let mut json = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        if (json.len() as u64) > MAX_HISTORY_BYTES {
+            let mut trimmed = self.clone();
+            while (json.len() as u64) > MAX_HISTORY_BYTES {
+                if let Some(entry) = trimmed
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| !e.pinned && e.ocr_text.is_some())
+                {
+                    entry.ocr_text = None;
+                } else if let Some(pos) = trimmed.entries.iter().rposition(|e| !e.pinned) {
+                    trimmed.entries.remove(pos);
+                } else if let Some(entry) = trimmed
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.ocr_text.is_some())
+                {
+                    entry.ocr_text = None;
+                } else if !trimmed.entries.is_empty() {
+                    trimmed.entries.pop();
+                } else {
+                    break;
+                }
+                json = serde_json::to_vec_pretty(&trimmed)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+        }
+
         crate::write_atomic_mode(&path, &json, Some(0o600))
+    }
+
+    /// Acquires an exclusive advisory `flock` on `<data_dir>/history.json.lock`, loads history,
+    /// runs `f`, saves history, and releases the lock.
+    pub fn mutate<F, R>(f: F) -> std::io::Result<R>
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        Self::mutate_in(&crate::data_dir(), f)
+    }
+
+    /// Acquires an exclusive advisory `flock` on `<dir>/history.json.lock`, loads history from
+    /// `dir`, runs `f`, saves history to `dir`, and releases the lock.
+    pub fn mutate_in<F, R>(dir: &Path, f: F) -> std::io::Result<R>
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        let _lock = acquire_history_lock(dir)?;
+        let mut history = Self::load_from(dir);
+        let result = f(&mut history);
+        history.save_to(dir)?;
+        Ok(result)
     }
 
     /// Inserts `entry` at the front, preserving pinned entries and pruning oldest unpinned
     /// entries beyond `max`.
-    pub fn add(&mut self, entry: ScreenshotEntry, max: usize) {
+    pub fn add(&mut self, mut entry: ScreenshotEntry, max: usize) {
+        if let Some(text) = entry.ocr_text.take() {
+            entry.ocr_text = Some(truncate_utf8_bytes(text, MAX_ENTRY_OCR_BYTES));
+        }
         self.entries.retain(|e| e.id != entry.id);
         self.entries.insert(0, entry);
         while self.entries.len() > max {
@@ -101,7 +157,7 @@ impl ScreenshotHistory {
 
     pub fn update_ocr(&mut self, id: &str, text: String, lang: String) -> bool {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            entry.ocr_text = Some(text);
+            entry.ocr_text = Some(truncate_utf8_bytes(text, MAX_ENTRY_OCR_BYTES));
             entry.ocr_lang = Some(lang);
             true
         } else {
@@ -144,58 +200,124 @@ impl ScreenshotHistory {
     }
 }
 
-fn is_safe_screenshot_file(path: &Path) -> bool {
+struct HistoryLock(File);
+
+impl Drop for HistoryLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+
+        // SAFETY: `self.0` holds a valid open file descriptor.
+        unsafe {
+            let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn acquire_history_lock(dir: &Path) -> std::io::Result<HistoryLock> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    if !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    let lock_path = dir.join("history.json.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    loop {
+        // SAFETY: `file` holds a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(HistoryLock(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
+
+/// Returns `true` only if `path` is an existing regular image file (not a symlink) inside either
+/// `default_pictures_dir()` or the user's configured `effective_save_dir()`.
+pub fn is_safe_screenshot_file(path: &Path) -> bool {
+    is_safe_screenshot_file_in(
+        path,
+        &[
+            crate::default_pictures_dir(),
+            crate::load_prefs().effective_save_dir(),
+        ],
+    )
+}
+
+fn is_safe_screenshot_file_in(path: &Path, allowed_dirs: &[PathBuf]) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
     if !meta.file_type().is_file() {
         return false;
     }
-
-    if let (Ok(canon_file), Ok(canon_pics)) = (
-        std::fs::canonicalize(path),
-        std::fs::canonicalize(crate::default_pictures_dir()),
-    ) && canon_file.starts_with(&canon_pics)
-    {
-        return true;
-    }
-
-    matches!(
+    let is_image_ext = matches!(
         path.extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
         Some("png" | "jpg" | "jpeg" | "webp")
-    )
+    );
+    if !is_image_ext {
+        return false;
+    }
+
+    let Ok(canon_file) = std::fs::canonicalize(path) else {
+        return false;
+    };
+
+    allowed_dirs.iter().any(|dir| {
+        std::fs::canonicalize(dir)
+            .map(|canon_dir| canon_file.starts_with(&canon_dir))
+            .unwrap_or(false)
+    })
 }
 
-fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+/// Safely reads a regular file with `O_NONBLOCK | O_NOCTTY | O_CLOEXEC` up to `max_bytes`.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
-        .open(path)?;
-    let meta = file.metadata()?;
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+        return Err("not a regular file".into());
     }
     if meta.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file exceeds size limit",
-        ));
+        return Err("file exceeds size limit".into());
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
     if buf.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file exceeds size limit",
-        ));
+        return Err("file exceeds size limit".into());
     }
     Ok(buf)
 }
@@ -258,16 +380,42 @@ fn spawn_wl_copy(args: &[&str], data: &[u8]) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to launch wl-copy: {e}"))?;
 
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(data)
-            .map_err(|e| format!("Failed to write clipboard data to wl-copy: {e}"))?;
-        drop(stdin);
+        let payload = data.to_vec();
+        std::thread::spawn(move || {
+            let res = stdin.write_all(&payload);
+            drop(stdin);
+            let _ = tx.send(res);
+        });
+    } else {
+        let _ = tx.send(Ok(()));
     }
 
-    // Wait briefly so immediate failures are reported, without hanging on the forked server.
+    // Enforce the 500 ms deadline cleanly for both stdin writing and immediate failure detection.
     let deadline = Instant::now() + Duration::from_millis(500);
+    let mut write_done = false;
+
     loop {
+        if !write_done {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    write_done = true;
+                }
+                Ok(Err(e)) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Failed to write clipboard data to wl-copy: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Clipboard writer thread terminated unexpectedly".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
@@ -277,11 +425,20 @@ fn spawn_wl_copy(args: &[&str], data: &[u8]) -> Result<(), String> {
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    if !write_done {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Timed out writing clipboard data to wl-copy".into());
+                    }
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(e) => return Err(format!("Failed waiting for wl-copy: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for wl-copy: {e}"));
+            }
         }
     }
 }
@@ -468,33 +625,64 @@ fn capture_with_gnome_screenshot(mode: CaptureMode, out_path: &str) -> Result<()
     run_capture_cmd("gnome-screenshot", &args)
 }
 
-fn capture_with_cosmic_screenshot(save_dir: &Path, out_path: &Path) -> Result<(), String> {
+fn capture_with_cosmic_screenshot(
+    mode: CaptureMode,
+    save_dir: &Path,
+    out_path: &Path,
+) -> Result<(), String> {
     let save_dir_str = save_dir
         .to_str()
         .ok_or_else(|| "Save directory path is not valid UTF-8".to_string())?;
+    let interactive = mode != CaptureMode::Full;
+    let interactive_flag = if interactive {
+        "--interactive=true"
+    } else {
+        "--interactive=false"
+    };
+    let timeout = if interactive {
+        SLURP_TIMEOUT
+    } else {
+        CAPTURE_TIMEOUT
+    };
     let out = maprisma_kit::cmd::run_bounded_output(
         "cosmic-screenshot",
-        &["--interactive=false", "--modal=false", "-s", save_dir_str],
-        CAPTURE_TIMEOUT,
+        &[interactive_flag, "--modal=false", "-s", save_dir_str],
+        timeout,
         16 * 1024,
         16 * 1024,
     )
     .ok_or_else(|| "cosmic-screenshot failed to launch or timed out".to_string())?;
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if interactive && printed.is_empty() && stderr.is_empty() {
+            return Err("Selection cancelled".into());
+        }
         return Err(if stderr.is_empty() {
             format!("cosmic-screenshot exited with status {}", out.status)
         } else {
             format!("cosmic-screenshot failed: {stderr}")
         });
     }
-    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !printed.is_empty() {
-        let src = PathBuf::from(&printed);
-        if src.is_file() && src != out_path {
-            std::fs::rename(&src, out_path)
-                .map_err(|e| format!("Failed to move screenshot to {}: {e}", out_path.display()))?;
+    if printed.is_empty() {
+        if interactive {
+            return Err("Selection cancelled".into());
         }
+        return Err("cosmic-screenshot did not return a file path".into());
+    }
+    let src = PathBuf::from(&printed);
+    if !src.is_file() {
+        if interactive {
+            return Err("Selection cancelled".into());
+        }
+        return Err(format!(
+            "cosmic-screenshot did not produce file {}",
+            src.display()
+        ));
+    }
+    if src != out_path {
+        std::fs::rename(&src, out_path)
+            .map_err(|e| format!("Failed to move screenshot to {}: {e}", out_path.display()))?;
     }
     Ok(())
 }
@@ -555,7 +743,7 @@ pub fn capture_now(req: &CaptureRequest) -> Result<CaptureOutcome, String> {
             } else if has_tool("spectacle") {
                 capture_with_spectacle(req.mode, out_path_str)
             } else if has_tool("cosmic-screenshot") {
-                capture_with_cosmic_screenshot(&req.save_dir, &out_path)
+                capture_with_cosmic_screenshot(req.mode, &req.save_dir, &out_path)
             } else if has_tool("gnome-screenshot") {
                 capture_with_gnome_screenshot(req.mode, out_path_str)
             } else {
@@ -588,7 +776,7 @@ pub fn capture_now(req: &CaptureRequest) -> Result<CaptureOutcome, String> {
 
     let size_bytes = png_bytes.len() as u64;
 
-    let image_copied = if req.copy_image {
+    let mut image_copied = if req.copy_image {
         copy_png_to_clipboard(&png_bytes).is_ok()
     } else {
         false
@@ -604,6 +792,9 @@ pub fn capture_now(req: &CaptureRequest) -> Result<CaptureOutcome, String> {
             Ok(res) => {
                 if req.copy_ocr_text && !res.text.is_empty() {
                     ocr_copied = copy_text_to_clipboard(&res.text).is_ok();
+                    if ocr_copied {
+                        image_copied = false;
+                    }
                 }
                 ocr_text = Some(res.text);
                 ocr_lang = Some(res.language);
@@ -628,9 +819,9 @@ pub fn capture_now(req: &CaptureRequest) -> Result<CaptureOutcome, String> {
     };
 
     let prefs = crate::load_prefs();
-    let mut history = ScreenshotHistory::load();
-    history.add(entry.clone(), prefs.max_history);
-    let _ = history.save();
+    let _ = ScreenshotHistory::mutate(|history| {
+        history.add(entry.clone(), prefs.max_history);
+    });
 
     Ok(CaptureOutcome {
         entry,
@@ -790,5 +981,105 @@ mod tests {
         assert_eq!(relative_time_from(1000, 1300), "5m ago");
         assert_eq!(relative_time_from(1000, 1000 + 7200), "2h ago");
         assert_eq!(relative_time_from(1000, 1000 + 172_800), "2d ago");
+    }
+
+    #[test]
+    fn safe_screenshot_file_rejects_symlinks_and_outside_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "maprisma-screenshot-safe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let good_png = allowed.join("shot.png");
+        std::fs::write(&good_png, b"png").unwrap();
+
+        let bad_txt = allowed.join("notes.txt");
+        std::fs::write(&bad_txt, b"txt").unwrap();
+
+        let outside_png = outside.join("other.png");
+        std::fs::write(&outside_png, b"png").unwrap();
+
+        let link_in_allowed = allowed.join("link.png");
+        std::os::unix::fs::symlink(&good_png, &link_in_allowed).unwrap();
+
+        assert!(is_safe_screenshot_file_in(
+            &good_png,
+            std::slice::from_ref(&allowed)
+        ));
+        assert!(!is_safe_screenshot_file_in(
+            &bad_txt,
+            std::slice::from_ref(&allowed)
+        ));
+        assert!(!is_safe_screenshot_file_in(
+            &outside_png,
+            std::slice::from_ref(&allowed)
+        ));
+        assert!(!is_safe_screenshot_file_in(
+            &link_in_allowed,
+            std::slice::from_ref(&allowed)
+        ));
+
+        // Public wrapper rejects paths outside default_pictures_dir/effective_save_dir and symlinks.
+        assert!(!is_safe_screenshot_file(&outside_png));
+        assert!(!is_safe_screenshot_file(&link_in_allowed));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn history_truncates_ocr_text_on_utf8_boundary() {
+        // Multi-byte UTF-8 character ('ä' = 2 bytes): ensure truncation never splits a char.
+        let huge = "ä".repeat(MAX_ENTRY_OCR_BYTES);
+        assert!(huge.len() > MAX_ENTRY_OCR_BYTES);
+
+        let mut hist = ScreenshotHistory::default();
+        let mut entry = sample_entry("1", "/tmp/a.png", false);
+        entry.ocr_text = Some(huge.clone());
+        hist.add(entry, 10);
+
+        let stored = hist.get("1").and_then(|e| e.ocr_text.as_deref()).unwrap();
+        assert!(stored.len() <= MAX_ENTRY_OCR_BYTES);
+        assert!(stored.len() >= MAX_ENTRY_OCR_BYTES - 3);
+        assert!(stored.chars().all(|c| c == 'ä'));
+
+        assert!(hist.update_ocr("1", huge, "deu".into()));
+        let updated = hist.get("1").and_then(|e| e.ocr_text.as_deref()).unwrap();
+        assert!(updated.len() <= MAX_ENTRY_OCR_BYTES);
+        assert!(updated.chars().all(|c| c == 'ä'));
+    }
+
+    #[test]
+    fn history_mutate_in_locks_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "maprisma-screenshot-mutate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let count = ScreenshotHistory::mutate_in(&dir, |hist| {
+            hist.add(sample_entry("m1", "/tmp/m1.png", false), 10);
+            hist.entries.len()
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(dir.join("history.json.lock").exists());
+
+        let count2 = ScreenshotHistory::mutate_in(&dir, |hist| {
+            hist.add(sample_entry("m2", "/tmp/m2.png", true), 10);
+            hist.entries.len()
+        })
+        .unwrap();
+        assert_eq!(count2, 2);
+
+        let loaded = ScreenshotHistory::load_from(&dir);
+        let ids: Vec<&str> = loaded.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["m2", "m1"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

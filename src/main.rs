@@ -21,7 +21,7 @@ use maprisma_screenshot::i18n::{self, choices, tr, trf};
 use maprisma_screenshot::ocr::{self, OcrResult};
 use maprisma_screenshot::{
     APP_ID, APP_NAME, AppPrefs, CLOSE_WINDOW, DELAY_OPTIONS, RELOAD_HISTORY, WINDOW_APP_ID, WINDOW_BUS,
-    WindowControl, load_prefs, save_pref_key, save_prefs,
+    WindowControl, load_prefs, save_pref_key,
 };
 
 static AUTOSIZE_ID: LazyLock<Id> = LazyLock::new(|| Id::new("screenshot-autosize"));
@@ -377,6 +377,7 @@ enum Message {
     CaptureFinished(Result<CaptureOutcome, String>),
     SelectEntry(String),
     CopyImage(String),
+    CopyImageFinished(Result<(), String>),
     CopyOcrText(String),
     RunOcr(String),
     OcrFinished(String, Result<OcrResult, String>),
@@ -426,6 +427,7 @@ struct Panel<const WINDOW: bool> {
     tesseract_ok: bool,
     page: Page,
     busy_label: Option<String>,
+    hid_for_capture: bool,
     status_banner: Option<String>,
     error_banner: Option<String>,
     // Ask AI state
@@ -461,10 +463,6 @@ impl<const WINDOW: bool> Panel<WINDOW> {
         self.cached_theme = skin::theme(&self.prefs.skin, &self.prefs.corners)
             .or_else(|| corners::theme(&self.prefs.corners))
             .or_else(look::theme);
-    }
-
-    fn persist_prefs(&self) {
-        let _ = save_prefs(&self.prefs);
     }
 
     fn close_popup(&mut self) -> Task<Message> {
@@ -1295,6 +1293,7 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
             tesseract_ok,
             page: Page::Main,
             busy_label: None,
+            hid_for_capture: false,
             status_banner: None,
             error_banner: None,
             ai_input: String::new(),
@@ -1386,6 +1385,23 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
                 } else {
                     tr("capturing")
                 });
+                let hide = self.prefs.hide_on_capture;
+                let hide_task = if hide {
+                    if self.window_mode {
+                        if let Some(id) = self.core.main_window_id() {
+                            self.hid_for_capture = true;
+                            window::minimize(id, true)
+                        } else {
+                            Task::none()
+                        }
+                    } else if self.popup.is_some() {
+                        self.close_popup()
+                    } else {
+                        Task::none()
+                    }
+                } else {
+                    Task::none()
+                };
                 let req = CaptureRequest {
                     mode,
                     delay_secs: self.prefs.delay_secs,
@@ -1395,8 +1411,13 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
                     copy_ocr_text: self.prefs.auto_copy_ocr && run_ocr,
                     save_dir: self.prefs.effective_save_dir(),
                 };
-                return Task::perform(
-                    tokio::task::spawn_blocking(move || capture::capture_now(&req)),
+                let cap_task = Task::perform(
+                    tokio::task::spawn_blocking(move || {
+                        if hide {
+                            std::thread::sleep(Duration::from_millis(180));
+                        }
+                        capture::capture_now(&req)
+                    }),
                     |res| {
                         let out = match res {
                             Ok(r) => r,
@@ -1405,9 +1426,20 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
                         cosmic::Action::App(Message::CaptureFinished(out))
                     },
                 );
+                return Task::batch([hide_task, cap_task]);
             }
             Message::CaptureFinished(res) => {
                 self.busy_label = None;
+                let restore_task = if self.hid_for_capture {
+                    self.hid_for_capture = false;
+                    if let Some(id) = self.core.main_window_id() {
+                        window::minimize(id, false)
+                    } else {
+                        Task::none()
+                    }
+                } else {
+                    Task::none()
+                };
                 match res {
                     Ok(outcome) => {
                         self.history = ScreenshotHistory::load();
@@ -1429,24 +1461,36 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
                         }
                     }
                 }
+                return restore_task;
             }
             Message::SelectEntry(id) => {
                 self.selected_id = Some(id);
             }
             Message::CopyImage(id) => {
                 if let Some(entry) = self.history.get(&id) {
-                    match std::fs::read(&entry.path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|bytes| capture::copy_png_to_clipboard(&bytes))
-                    {
-                        Ok(()) => {
-                            self.error_banner = None;
-                            self.status_banner = Some(tr("copied_image"));
-                        }
-                        Err(err) => self.error_banner = Some(err),
-                    }
+                    let path = PathBuf::from(&entry.path);
+                    return Task::perform(
+                        tokio::task::spawn_blocking(move || {
+                            let bytes = capture::read_regular_file_bounded(&path, 64 * 1024 * 1024)?;
+                            capture::copy_png_to_clipboard(&bytes)
+                        }),
+                        |r| {
+                            let res = match r {
+                                Ok(inner) => inner,
+                                Err(e) => Err(format!("Copy worker failed: {e}")),
+                            };
+                            cosmic::Action::App(Message::CopyImageFinished(res))
+                        },
+                    );
                 }
             }
+            Message::CopyImageFinished(res) => match res {
+                Ok(()) => {
+                    self.error_banner = None;
+                    self.status_banner = Some(tr("copied_image"));
+                }
+                Err(err) => self.error_banner = Some(err),
+            },
             Message::CopyOcrText(id) => {
                 if let Some(text) = self.history.get(&id).and_then(|e| e.ocr_text.as_deref()) {
                     match capture::copy_text_to_clipboard(text) {
@@ -1489,8 +1533,12 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
                 match res {
                     Ok(ocr_res) => {
                         let chars = ocr_res.text.len();
-                        self.history.update_ocr(&id, ocr_res.text, ocr_res.language);
-                        let _ = self.history.save();
+                        let text = ocr_res.text;
+                        let lang = ocr_res.language;
+                        let _ = ScreenshotHistory::mutate(|h| {
+                            h.update_ocr(&id, text, lang);
+                        });
+                        self.history = ScreenshotHistory::load();
                         self.status_banner = Some(if chars == 0 {
                             tr("ocr_empty")
                         } else {
@@ -1501,12 +1549,16 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
                 }
             }
             Message::TogglePin(id) => {
-                self.history.toggle_pin(&id);
-                let _ = self.history.save();
+                let _ = ScreenshotHistory::mutate(|h| {
+                    h.toggle_pin(&id);
+                });
+                self.history = ScreenshotHistory::load();
             }
             Message::DeleteEntry(id) => {
-                self.history.delete(&id, false);
-                let _ = self.history.save();
+                let _ = ScreenshotHistory::mutate(|h| {
+                    h.delete(&id, true);
+                });
+                self.history = ScreenshotHistory::load();
                 if self.selected_id.as_deref() == Some(id.as_str()) {
                     self.selected_id = self.history.latest().map(|e| e.id.clone());
                 }
@@ -1520,44 +1572,44 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
             }
             Message::SetDelay(sec) => {
                 self.prefs.delay_secs = sec;
-                self.persist_prefs();
+                let _ = save_pref_key("delay_secs", serde_json::json!(sec));
             }
             Message::SetOcrLang(lang) => {
                 if ocr::is_valid_lang_spec(&lang) {
-                    self.prefs.ocr_language = lang;
-                    self.persist_prefs();
+                    self.prefs.ocr_language = lang.clone();
+                    let _ = save_pref_key("ocr_language", serde_json::json!(lang));
                 }
             }
             Message::ToggleAutoCopyImage(v) => {
                 self.prefs.auto_copy_image = v;
-                self.persist_prefs();
+                let _ = save_pref_key("auto_copy_image", serde_json::json!(v));
             }
             Message::ToggleAutoCopyOcr(v) => {
                 self.prefs.auto_copy_ocr = v;
-                self.persist_prefs();
+                let _ = save_pref_key("auto_copy_ocr", serde_json::json!(v));
             }
             Message::ToggleHideOnCapture(v) => {
                 self.prefs.hide_on_capture = v;
-                self.persist_prefs();
+                let _ = save_pref_key("hide_on_capture", serde_json::json!(v));
             }
             Message::ToggleAskAiEnabled(v) => {
                 self.prefs.ask_ai_enabled = v;
-                self.persist_prefs();
+                let _ = save_pref_key("ask_ai_enabled", serde_json::json!(v));
             }
             Message::SetLanguage(lang) => {
                 self.prefs.language = lang.clone();
                 i18n::set_language(&lang);
-                self.persist_prefs();
+                let _ = save_pref_key("language", serde_json::json!(lang));
             }
             Message::SetCorners(c) => {
                 self.prefs.corners = corners::normalize(&c).into();
                 self.refresh_theme();
-                self.persist_prefs();
+                let _ = save_pref_key("corners", serde_json::json!(self.prefs.corners));
             }
             Message::SetSkin(s) => {
                 self.prefs.skin = skin::normalize(&s).into();
                 self.refresh_theme();
-                self.persist_prefs();
+                let _ = save_pref_key("skin", serde_json::json!(self.prefs.skin));
             }
             Message::OpenPage(page) => {
                 self.page = page;
@@ -1633,6 +1685,9 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
             }
             Message::HistoryReloaded => {
                 self.history = ScreenshotHistory::load();
+                self.prefs = load_prefs();
+                i18n::set_language(&self.prefs.language);
+                self.refresh_theme();
                 if self.selected_id.is_none() {
                     self.selected_id = self.history.latest().map(|e| e.id.clone());
                 }

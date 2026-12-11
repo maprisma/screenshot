@@ -3,6 +3,8 @@
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -13,7 +15,6 @@ use crate::ocr;
 pub const SERVER_NAME: &str = "maprisma-screenshot";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const MAX_LINE_BYTES: usize = 512 * 1024;
 const MAX_BASE64_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -26,15 +27,18 @@ const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
+const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Run the JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub fn run_stdio_server() -> Result<(), Box<dyn std::error::Error>> {
     let stdin = io::stdin();
-    let stdout = io::stdout();
+    let stdout = Arc::new(Mutex::new(io::stdout()));
     let mut reader = BufReader::new(stdin.lock());
-    let mut out = stdout.lock();
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
 
     loop {
+        workers.retain(|h| !h.is_finished());
+
         match read_bounded_line(&mut reader, MAX_LINE_BYTES)? {
             LineRead::Eof => break,
             LineRead::TooLong => {
@@ -43,7 +47,7 @@ pub fn run_stdio_server() -> Result<(), Box<dyn std::error::Error>> {
                     ERR_PARSE,
                     &format!("Request line exceeds maximum size of {MAX_LINE_BYTES} bytes"),
                 );
-                write_json_line(&mut out, &err)?;
+                write_json_line_shared(&stdout, &err)?;
             }
             LineRead::Line(line) => {
                 let trimmed = line.trim();
@@ -58,15 +62,22 @@ pub fn run_stdio_server() -> Result<(), Box<dyn std::error::Error>> {
                             ERR_PARSE,
                             &format!("Invalid JSON: {e}"),
                         );
-                        write_json_line(&mut out, &err)?;
+                        write_json_line_shared(&stdout, &err)?;
                         continue;
                     }
                 };
-                if let Some(resp) = handle_request(&req) {
-                    write_json_line(&mut out, &resp)?;
-                }
+                let out = Arc::clone(&stdout);
+                workers.push(thread::spawn(move || {
+                    if let Some(resp) = handle_request(&req) {
+                        let _ = write_json_line_shared(&out, &resp);
+                    }
+                }));
             }
         }
+    }
+
+    for handle in workers {
+        let _ = handle.join();
     }
 
     Ok(())
@@ -119,12 +130,15 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     }
 }
 
-fn write_json_line<W: Write>(out: &mut W, value: &Value) -> io::Result<()> {
+fn write_json_line_shared(out: &Arc<Mutex<io::Stdout>>, value: &Value) -> io::Result<()> {
     let encoded = serde_json::to_string(value)
         .map_err(|e| io::Error::other(format!("JSON serialization failed: {e}")))?;
-    out.write_all(encoded.as_bytes())?;
-    out.write_all(b"\n")?;
-    out.flush()
+    let mut guard = out
+        .lock()
+        .map_err(|_| io::Error::other("stdout mutex poisoned"))?;
+    guard.write_all(encoded.as_bytes())?;
+    guard.write_all(b"\n")?;
+    guard.flush()
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -194,10 +208,9 @@ pub fn handle_request(req: &Value) -> Option<Value> {
     };
 
     // Notifications do not have an `id` and must not receive a response.
-    if id.is_none() || method.starts_with("notifications/") {
+    let Some(id) = id else {
         return None;
-    }
-    let id = id.unwrap_or(Value::Null);
+    };
     let params = obj.get("params");
 
     match method {
@@ -222,9 +235,13 @@ fn handle_initialize(id: Value, params: Option<&Value>) -> Value {
     let requested = params
         .and_then(|p| p.get("protocolVersion"))
         .and_then(Value::as_str);
+    let newest = SUPPORTED_PROTOCOL_VERSIONS
+        .last()
+        .copied()
+        .unwrap_or("2025-06-18");
     let negotiated = requested
         .and_then(|v| SUPPORTED_PROTOCOL_VERSIONS.iter().copied().find(|&s| s == v))
-        .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+        .unwrap_or(newest);
 
     jsonrpc_ok(
         id,
@@ -275,8 +292,7 @@ fn tool_definitions() -> Value {
                     },
                     "copy_image": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "Whether to copy the captured PNG image to the Wayland clipboard."
+                        "description": "Whether to copy the captured PNG image to the Wayland clipboard. Defaults to !run_ocr."
                     },
                     "copy_ocr_text": {
                         "type": "boolean",
@@ -439,8 +455,8 @@ fn handle_resources_read(id: Value, params: Option<&Value>) -> Value {
         _ => {
             return jsonrpc_error(
                 id,
-                ERR_INVALID_PARAMS,
-                &format!("Unknown resource URI: {uri}"),
+                ERR_RESOURCE_NOT_FOUND,
+                &format!("Resource not found: {uri}"),
             );
         }
     };
@@ -541,7 +557,7 @@ fn tool_screenshot_capture(args: &serde_json::Map<String, Value>) -> Result<Valu
     let delay_secs = delay_u64 as u8;
 
     let run_ocr = opt_bool(args, "run_ocr", true)?;
-    let copy_image = opt_bool(args, "copy_image", true)?;
+    let copy_image = opt_bool(args, "copy_image", !run_ocr)?;
     let copy_ocr_text = opt_bool(args, "copy_ocr_text", true)?;
     let return_base64 = opt_bool(args, "return_base64", false)?;
 
@@ -645,14 +661,49 @@ fn tool_screenshot_ocr(args: &serde_json::Map<String, Value>) -> Result<Value, (
         return Err((ERR_INVALID_PARAMS, "Invalid 'id' parameter".into()));
     }
 
-    let mut history = ScreenshotHistory::load();
+    let history = ScreenshotHistory::load();
     let (target_path, matched_id): (PathBuf, Option<String>) = if let Some(p) = path_arg {
+        let canon = std::fs::canonicalize(p).map_err(|_| {
+            (
+                ERR_INVALID_PARAMS,
+                format!("Path does not exist or is not accessible: {p}"),
+            )
+        })?;
+        let is_file = std::fs::metadata(&canon)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !is_file {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!("Path is not a regular file: {p}"),
+            ));
+        }
         let matched = history
             .entries
             .iter()
-            .find(|e| e.path == p)
+            .find(|e| {
+                std::fs::canonicalize(&e.path)
+                    .map(|ep| ep == canon)
+                    .unwrap_or(false)
+            })
             .map(|e| e.id.clone());
-        (PathBuf::from(p), matched)
+        let allowed_roots = [
+            prefs.effective_save_dir(),
+            crate::default_pictures_dir(),
+            crate::data_dir(),
+        ];
+        let in_allowed_dir = allowed_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|canon_root| canon.starts_with(&canon_root))
+                .unwrap_or(false)
+        });
+        if !in_allowed_dir && matched.is_none() {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "Path is outside allowed screenshot directories".into(),
+            ));
+        }
+        (canon, matched)
     } else if let Some(id) = id_arg {
         let Some(entry) = history.get(id) else {
             return Ok(tool_error_result(&format!(
@@ -672,10 +723,12 @@ fn tool_screenshot_ocr(args: &serde_json::Map<String, Value>) -> Result<Value, (
         Err(err) => return Ok(tool_error_result(&err)),
     };
 
-    if let Some(ref entry_id) = matched_id
-        && history.update_ocr(entry_id, result.text.clone(), result.language.clone())
-    {
-        let _ = history.save();
+    if let Some(ref entry_id) = matched_id {
+        let text = result.text.clone();
+        let language = result.language.clone();
+        let _ = ScreenshotHistory::mutate(|h| {
+            let _ = h.update_ocr(entry_id, text, language);
+        });
     }
 
     let copied = if copy_to_clipboard && !result.text.is_empty() {
@@ -766,13 +819,12 @@ fn tool_screenshot_delete(args: &serde_json::Map<String, Value>) -> Result<Value
     }
     let remove_file = opt_bool(args, "remove_file", false)?;
 
-    let mut history = ScreenshotHistory::load();
-    let deleted = history.delete(id, remove_file);
-    if deleted
-        && let Err(err) = history.save()
-    {
+    let mut deleted = false;
+    if let Err(err) = ScreenshotHistory::mutate(|h| {
+        deleted = h.delete(id, remove_file);
+    }) {
         return Ok(tool_error_result(&format!(
-            "Deleted entry in memory but failed to save history: {err}"
+            "Failed to update screenshot history: {err}"
         )));
     }
 
@@ -850,7 +902,7 @@ mod tests {
         assert_eq!(resp["result"]["serverInfo"]["name"], SERVER_NAME);
         assert_eq!(resp["result"]["serverInfo"]["version"], SERVER_VERSION);
 
-        // Unsupported version falls back to DEFAULT_PROTOCOL_VERSION.
+        // Unsupported version falls back to the newest supported version.
         let req_old = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -858,10 +910,7 @@ mod tests {
             "params": { "protocolVersion": "1999-01-01" }
         });
         let resp_old = handle_request(&req_old).expect("response expected");
-        assert_eq!(
-            resp_old["result"]["protocolVersion"],
-            DEFAULT_PROTOCOL_VERSION
-        );
+        assert_eq!(resp_old["result"]["protocolVersion"], "2025-06-18");
     }
 
     #[test]
@@ -871,6 +920,18 @@ mod tests {
             "method": "notifications/initialized"
         });
         assert!(handle_request(&notif).is_none());
+    }
+
+    #[test]
+    fn notification_with_id_returns_method_not_found() {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "notifications/initialized"
+        });
+        let resp = handle_request(&req).expect("response expected when id is present");
+        assert_eq!(resp["id"], 42);
+        assert_eq!(resp["error"]["code"], ERR_METHOD_NOT_FOUND);
     }
 
     #[test]
@@ -951,7 +1012,7 @@ mod tests {
             let _: Value = serde_json::from_str(text).expect("resource text must be valid JSON");
         }
 
-        // Unknown resource URI returns -32602.
+        // Unknown resource URI returns MCP -32002 (Resource not found).
         let bad_uri = json!({
             "jsonrpc": "2.0",
             "id": 6,
@@ -959,7 +1020,7 @@ mod tests {
             "params": { "uri": "screenshot://nope" }
         });
         let bad_resp = handle_request(&bad_uri).expect("error expected");
-        assert_eq!(bad_resp["error"]["code"], ERR_INVALID_PARAMS);
+        assert_eq!(bad_resp["error"]["code"], ERR_RESOURCE_NOT_FOUND);
     }
 
     #[test]
@@ -1079,6 +1140,40 @@ mod tests {
             handle_request(&bad_copy).unwrap()["error"]["code"],
             ERR_INVALID_PARAMS
         );
+    }
+
+    #[test]
+    fn screenshot_ocr_rejects_paths_outside_allowed_dirs() {
+        let etc_passwd = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "screenshot_ocr",
+                "arguments": { "path": "/etc/passwd" }
+            }
+        });
+        let resp = handle_request(&etc_passwd).expect("error expected");
+        assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS);
+
+        // Also verify a real file in temp_dir outside screenshot directories is rejected.
+        let tmp_file = std::env::temp_dir().join(format!(
+            "maprisma-screenshot-mcp-outside-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_file, b"not-a-real-png").expect("write temp file");
+        let outside_req = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "screenshot_ocr",
+                "arguments": { "path": tmp_file.to_string_lossy() }
+            }
+        });
+        let outside_resp = handle_request(&outside_req).expect("error expected");
+        let _ = std::fs::remove_file(&tmp_file);
+        assert_eq!(outside_resp["error"]["code"], ERR_INVALID_PARAMS);
     }
 
     #[test]
