@@ -1,0 +1,27 @@
+[Desktop Entry]
+Name=Maprisma Screenshot
+Name[de]=Maprisma Screenshot
+Name[fr]=Maprisma Screenshot
+Name[es]=Maprisma Screenshot
+Name[it]=Maprisma Screenshot
+Name[pt]=Maprisma Screenshot
+Name[nl]=Maprisma Screenshot
+Name[pl]=Maprisma Screenshot
+Comment=Fast, local Wayland screenshot & OCR tool with Ask AI and MCP server
+Comment[de]=Schnelles, lokales Wayland-Screenshot- & OCR-Werkzeug mit Ask AI und MCP-Server
+Comment[fr]=Outil Wayland local et rapide de capture d'écran & OCR avec Ask AI et serveur MCP
+Comment[es]=Herramienta Wayland rápida y local de capturas de pantalla y OCR con Ask AI y servidor MCP
+Comment[it]=Strumento Wayland veloce e locale per screenshot e OCR con Ask AI e server MCP
+Comment[pt]=Ferramenta Wayland rápida e local de captura de ecrã e OCR com Ask AI e servidor MCP
+Comment[nl]=Snelle, lokale Wayland-schermafbeelding- & OCR-tool met Ask AI en MCP-server
+Comment[pl]=Szybkie, lokalne narzędzie Wayland do zrzutów ekranu i OCR z Ask AI i serwerem MCP
+Type=Application
+Exec=maprisma-screenshot --applet
+Terminal=false
+Categories=COSMIC;Utility;Graphics;
+Keywords=COSMIC;Applet;Screenshot;Capture;OCR;Tesseract;Text;Clipboard;AI;MCP;
+Icon=io.github.ubruckhaus.CosmicMaprismaScreenshot-symbolic
+NoDisplay=true
+X-CosmicApplet=true
+X-HostWaylandDisplay=true
+X-OverflowPriority=10
