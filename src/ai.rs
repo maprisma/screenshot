@@ -54,7 +54,7 @@ pub fn valid_helper_id(text: &str) -> bool {
             && !model.starts_with('-');
     }
 
-    matches!(trimmed, "auto" | "pi" | "claude" | "codex")
+    matches!(trimmed, "auto" | "agy" | "pi" | "claude" | "codex")
 }
 
 /// Parses `$XDG_CONFIG_HOME/maprisma-ai/settings.json` bytes and returns a validated helper ID
@@ -126,7 +126,88 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn environment_d_paths(home: &Path, inherited: &str) -> Vec<PathBuf> {
+    let cfg = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| v.starts_with('/'))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let dir = cfg.join("environment.d");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
+        .collect();
+    files.sort();
+    let home_str = home.to_string_lossy();
+    let mut current = inherited.to_string();
+    let mut out: Vec<PathBuf> = vec![];
+    for file in files.into_iter().take(32) {
+        let Ok(bytes) = read_regular_file_bounded(&file, 64 * 1024) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            if k.trim() != "PATH" {
+                continue;
+            }
+            let mut val = v.trim();
+            if val.len() >= 2
+                && ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
+            {
+                val = &val[1..val.len() - 1];
+            }
+            let expanded = val
+                .replace("${PATH}", &current)
+                .replace("$PATH", &current)
+                .replace("${HOME}", &home_str)
+                .replace("$HOME", &home_str);
+            let mut dirs: Vec<String> = vec![];
+            for seg in expanded.split(':') {
+                let d = seg.trim();
+                if d.starts_with('/')
+                    && !d.chars().any(|c| c.is_control())
+                    && !dirs.iter().any(|x| x == d)
+                {
+                    dirs.push(d.to_string());
+                }
+            }
+            if !dirs.is_empty() {
+                current = dirs.join(":");
+                for d in dirs {
+                    let pb = PathBuf::from(&d);
+                    if !out.iter().any(|x| x == &pb) {
+                        out.push(pb);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn find_helper_binary(name: &str) -> Option<PathBuf> {
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for dir in environment_d_paths(&home, &inherited) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(name);
@@ -146,18 +227,13 @@ fn find_helper_binary(name: &str) -> Option<PathBuf> {
         }
     }
 
-    let fallback = Path::new("/mnt/Data/Ai/bin").join(name);
-    if is_executable_file(&fallback) {
-        return Some(fallback);
-    }
-
     None
 }
 
-/// Detects installed AI CLI helpers in preference order (`pi`, `claude`, `codex`).
+/// Detects installed AI CLI helpers in preference order (`agy`, `pi`, `claude`, `codex`).
 pub fn detect_available_helpers() -> Vec<String> {
     let mut found = Vec::new();
-    for name in ["pi", "claude", "codex"] {
+    for name in ["agy", "pi", "claude", "codex"] {
         if find_helper_binary(name).is_some() {
             found.push(name.to_string());
         }
@@ -248,7 +324,23 @@ pub fn ask_ai(
     let full_prompt = build_prompt(prompt, image_path, ocr_text);
     let start = Instant::now();
 
-    let output = if helper == "pi" || helper.starts_with("pi:") {
+    let output = if helper == "agy" {
+        let bin = find_helper_binary("agy")
+            .ok_or_else(|| "AI helper `agy` could not be located.".to_string())?;
+        maprisma_kit::cmd::run_bounded_output(
+            &bin,
+            &[
+                "--mode=plan",
+                "--sandbox",
+                "--disable-slash-commands",
+                "-p",
+                &full_prompt,
+            ],
+            AI_TIMEOUT,
+            AI_MAX_STDOUT,
+            AI_MAX_STDERR,
+        )
+    } else if helper == "pi" || helper.starts_with("pi:") {
         let bin = find_helper_binary("pi")
             .ok_or_else(|| "AI helper `pi` could not be located.".to_string())?;
         let mut args: Vec<&str> = vec!["-p", "--no-session"];
@@ -325,6 +417,7 @@ mod tests {
     #[test]
     fn validates_helper_ids() {
         assert!(valid_helper_id("auto"));
+        assert!(valid_helper_id("agy"));
         assert!(valid_helper_id("pi"));
         assert!(valid_helper_id("claude"));
         assert!(valid_helper_id("codex"));
