@@ -170,7 +170,7 @@ impl Default for AppPrefs {
             hide_on_capture: true,
             max_history: 40,
             corners: "desktop".into(),
-            skin: "native".into(),
+            skin: maprisma_kit::skin::FOLLOW.into(),
             ask_ai_enabled: true,
             save_dir: None,
             window_size: None,
@@ -261,9 +261,7 @@ pub fn load_prefs_from(path: &Path) -> AppPrefs {
     if let Some(s) = map.get("corners").and_then(Value::as_str) {
         prefs.corners = maprisma_kit::corners::normalize(s).into();
     }
-    if let Some(s) = map.get("skin").and_then(Value::as_str) {
-        prefs.skin = maprisma_kit::skin::normalize(s).into();
-    }
+    prefs.skin = maprisma_kit::skin::normalize_app(map.get("skin").and_then(Value::as_str)).into();
     if let Some(b) = map.get("ask_ai_enabled").and_then(Value::as_bool) {
         prefs.ask_ai_enabled = b;
     }

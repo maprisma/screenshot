@@ -438,6 +438,7 @@ struct Panel<const WINDOW: bool> {
     ai_error: Option<String>,
     ai_helper_label: String,
     // Kit states
+    resolved_skin: String,
     cached_theme: Option<cosmic::Theme>,
     size_debounce: window_size::Debounce,
     shot_phase: shot::Phase,
@@ -460,7 +461,8 @@ impl<const WINDOW: bool> Panel<WINDOW> {
 
     fn refresh_theme(&mut self) {
         corners::set_current(&self.prefs.corners);
-        self.cached_theme = skin::theme(&self.prefs.skin, &self.prefs.corners)
+        self.resolved_skin = skin::resolve_app_skin(Some(&self.prefs.skin)).to_string();
+        self.cached_theme = skin::theme(&self.resolved_skin, &self.prefs.corners)
             .or_else(|| corners::theme(&self.prefs.corners))
             .or_else(look::theme);
     }
@@ -522,7 +524,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
 
     fn themed_window_content(&self) -> Element<'_, Message> {
         let content = self.popup_content();
-        let framed = skin::apply_window(&self.prefs.skin, &self.prefs.corners, content);
+        let framed = skin::apply_window(&self.resolved_skin, &self.prefs.corners, content);
         match self.cached_theme.clone() {
             Some(t) => cosmic::iced::widget::themer(Some(t), framed)
                 .text_color(|t: &cosmic::Theme| t.cosmic().on_bg_color().into())
@@ -559,7 +561,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
             &self.shot_phase,
             NOTE_ID.clone(),
             &self.shot_labels(),
-            skin::card(&self.prefs.skin),
+            skin::card(&self.resolved_skin),
             Length::Fixed(POPUP_WIDTH - 28.0),
             Message::ShotNoteInput,
             Message::ShotNoteDone,
@@ -776,7 +778,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
         )
         .padding(10)
         .width(Length::Fill)
-        .class(skin::card(&self.prefs.skin));
+        .class(skin::card(&self.resolved_skin));
 
         col = col.push(capture_card);
 
@@ -803,7 +805,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
             )
             .padding(20)
             .width(Length::Fill)
-            .class(skin::sub_card(&self.prefs.skin));
+            .class(skin::sub_card(&self.resolved_skin));
             col = col.push(empty);
         } else {
             let mut list = column([]).spacing(6).width(Length::Fill);
@@ -891,14 +893,14 @@ impl<const WINDOW: bool> Panel<WINDOW> {
             )
             .padding(8)
             .width(Length::Fill)
-            .class(skin::sub_card(&self.prefs.skin));
+            .class(skin::sub_card(&self.resolved_skin));
             inner = inner.push(ocr_box);
         }
 
         container(inner)
             .padding(10)
             .width(Length::Fill)
-            .class(skin::card(&self.prefs.skin))
+            .class(skin::card(&self.resolved_skin))
             .into()
     }
 
@@ -969,7 +971,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
         container(r)
             .padding([4, 6])
             .width(Length::Fill)
-            .class(skin::sub_card(&self.prefs.skin))
+            .class(skin::sub_card(&self.resolved_skin))
             .into()
     }
 
@@ -1062,7 +1064,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
             )
             .padding(10)
             .width(Length::Fill)
-            .class(skin::card(&self.prefs.skin));
+            .class(skin::card(&self.resolved_skin));
             col = col.push(reply_card);
         }
 
@@ -1119,7 +1121,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
             container(cap_card)
                 .padding(10)
                 .width(Length::Fill)
-                .class(skin::card(&self.prefs.skin)),
+                .class(skin::card(&self.resolved_skin)),
         );
 
         // Appearance section (Language, Corners, Skin)
@@ -1161,7 +1163,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
             .push(flex_row(corner_btns).row_spacing(6).column_spacing(6));
 
         // Skins
-        let skin_btns: Vec<Element<'_, Message>> = skin::SKINS
+        let skin_btns: Vec<Element<'_, Message>> = skin::APP_SKINS
             .iter()
             .map(|&s| {
                 let active = self.prefs.skin == s;
@@ -1182,7 +1184,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
             container(app_card)
                 .padding(10)
                 .width(Length::Fill)
-                .class(skin::card(&self.prefs.skin)),
+                .class(skin::card(&self.resolved_skin)),
         );
 
         // Updates section
@@ -1205,7 +1207,7 @@ impl<const WINDOW: bool> Panel<WINDOW> {
             )
             .padding(10)
             .width(Length::Fill)
-            .class(skin::sub_card(&self.prefs.skin)),
+            .class(skin::sub_card(&self.resolved_skin)),
         );
 
         col.into()
@@ -1302,6 +1304,7 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
             ai_response: None,
             ai_error: None,
             ai_helper_label,
+            resolved_skin: String::new(),
             cached_theme: None,
             size_debounce: window_size::Debounce::new(start_size).with_position(saved_pos),
             shot_phase: shot::Phase::Idle,
@@ -1607,7 +1610,7 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
                 let _ = save_pref_key("corners", serde_json::json!(self.prefs.corners));
             }
             Message::SetSkin(s) => {
-                self.prefs.skin = skin::normalize(&s).into();
+                self.prefs.skin = skin::normalize_app(Some(&s)).into();
                 self.refresh_theme();
                 let _ = save_pref_key("skin", serde_json::json!(self.prefs.skin));
             }
@@ -1734,7 +1737,8 @@ impl<const WINDOW: bool> cosmic::Application for Panel<WINDOW> {
                 }
             }
             Message::LookRefreshed(changed) => {
-                if changed {
+                let resolved = skin::resolve_app_skin(Some(&self.prefs.skin)).to_string();
+                if changed || resolved != self.resolved_skin {
                     self.refresh_theme();
                 }
             }
