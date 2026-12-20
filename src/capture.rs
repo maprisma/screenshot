@@ -613,6 +613,168 @@ fn capture_with_spectacle(mode: CaptureMode, out_path: &str) -> Result<(), Strin
     Ok(())
 }
 
+fn is_gnome_env(current: &str, session: &str) -> bool {
+    let has_gnome = |s: &str| {
+        s.split(':')
+            .map(|part| part.trim().to_ascii_uppercase())
+            .any(|part| part == "GNOME" || part.starts_with("GNOME-"))
+    };
+    has_gnome(current) || (current.trim().is_empty() && has_gnome(session))
+}
+
+fn is_gnome_session() -> bool {
+    let current = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let session = format!(
+        "{}:{}",
+        std::env::var("XDG_SESSION_DESKTOP").unwrap_or_default(),
+        std::env::var("DESKTOP_SESSION").unwrap_or_default()
+    );
+    is_gnome_env(&current, &session)
+}
+
+fn file_uri_to_path(uri: &str) -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let raw = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))
+        .ok_or_else(|| format!("Unsupported portal screenshot URI: {uri}"))?;
+    if !raw.starts_with('/') {
+        return Err(format!("Portal screenshot URI is not an absolute path: {uri}"));
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            decoded.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    Ok(PathBuf::from(OsString::from_vec(decoded)))
+}
+
+fn capture_with_portal(mode: CaptureMode, out_path: &Path) -> Result<(), String> {
+    let out_path = out_path.to_path_buf();
+    let interactive = mode != CaptureMode::Full;
+    let timeout = if interactive {
+        SLURP_TIMEOUT
+    } else {
+        CAPTURE_TIMEOUT
+    };
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to start portal runtime: {e}"))?;
+        rt.block_on(async move {
+            tokio::time::timeout(timeout, capture_with_portal_async(interactive, &out_path))
+                .await
+                .map_err(|_| "xdg-desktop-portal screenshot timed out".to_string())?
+        })
+    })
+    .join()
+    .map_err(|_| "Portal screenshot thread panicked".to_string())?
+}
+
+async fn capture_with_portal_async(interactive: bool, out_path: &Path) -> Result<(), String> {
+    use std::collections::HashMap;
+    use std::pin::Pin;
+    use zbus::export::futures_core::Stream;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    static PORTAL_SEQ: AtomicU64 = AtomicU64::new(1);
+    let token = format!(
+        "maprisma_{}_{}",
+        std::process::id(),
+        PORTAL_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+
+    let conn = zbus::Connection::session()
+        .await
+        .map_err(|e| format!("D-Bus session connection failed: {e}"))?;
+
+    let unique = conn
+        .unique_name()
+        .ok_or_else(|| "D-Bus connection has no unique name".to_string())?;
+    let sender = unique.as_str().trim_start_matches(':').replace('.', "_");
+    let req_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.portal.Desktop")
+        .and_then(|b| b.path(req_path.as_str()))
+        .and_then(|b| b.interface("org.freedesktop.portal.Request"))
+        .and_then(|b| b.member("Response"))
+        .map_err(|e| format!("Invalid portal match rule: {e}"))?
+        .build();
+
+    let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, Some(4))
+        .await
+        .map_err(|e| format!("Failed to subscribe to portal response: {e}"))?;
+
+    let proxy = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Screenshot",
+    )
+    .await
+    .map_err(|e| format!("Failed to create portal screenshot proxy: {e}"))?;
+
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
+    options.insert("interactive", Value::from(interactive));
+
+    let _: OwnedObjectPath = proxy
+        .call("Screenshot", &("", options))
+        .await
+        .map_err(|e| format!("Portal Screenshot call failed: {e}"))?;
+
+    let msg = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+        .await
+        .ok_or_else(|| "Portal response stream ended unexpectedly".to_string())?
+        .map_err(|e| format!("Portal response error: {e}"))?;
+
+    let (code, results): (u32, HashMap<String, OwnedValue>) = msg
+        .body()
+        .deserialize()
+        .map_err(|e| format!("Invalid portal response payload: {e}"))?;
+
+    match code {
+        0 => {
+            let uri_val = results
+                .get("uri")
+                .ok_or_else(|| "Portal response missing screenshot uri".to_string())?;
+            let uri: &str = uri_val
+                .downcast_ref()
+                .map_err(|_| "Portal screenshot uri is not a string".to_string())?;
+            let src = file_uri_to_path(uri)?;
+            if src != out_path {
+                if std::fs::rename(&src, out_path).is_err() {
+                    std::fs::copy(&src, out_path).map_err(|e| {
+                        format!("Failed to copy portal screenshot to {}: {e}", out_path.display())
+                    })?;
+                    let _ = std::fs::remove_file(&src);
+                }
+            }
+            Ok(())
+        }
+        1 => Err("Selection cancelled".into()),
+        _ => Err(format!("Portal screenshot failed with status {code}")),
+    }
+}
+
 fn capture_with_gnome_screenshot(mode: CaptureMode, out_path: &str) -> Result<(), String> {
     let mut args = Vec::new();
     match mode {
@@ -738,7 +900,17 @@ pub fn capture_now(req: &CaptureRequest) -> Result<CaptureOutcome, String> {
             }
         }
         Desktop::Cosmic | Desktop::Other => {
-            if has_tool("grim") && (req.mode == CaptureMode::Full || has_tool("slurp")) {
+            if is_gnome_session() {
+                match capture_with_portal(req.mode, &out_path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err == "Selection cancelled" => Err(err),
+                    Err(err) if has_tool("gnome-screenshot") => {
+                        capture_with_gnome_screenshot(req.mode, out_path_str)
+                            .map_err(|fb| format!("{err}; gnome-screenshot fallback failed: {fb}"))
+                    }
+                    Err(err) => Err(err),
+                }
+            } else if has_tool("grim") && (req.mode == CaptureMode::Full || has_tool("slurp")) {
                 capture_with_grim(req.mode, out_path_str)
             } else if has_tool("spectacle") {
                 capture_with_spectacle(req.mode, out_path_str)
@@ -1081,5 +1253,23 @@ mod tests {
         assert_eq!(ids, vec!["m2", "m1"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gnome_env_detection_and_file_uri_decoding() {
+        assert!(is_gnome_env("ubuntu:GNOME", ""));
+        assert!(is_gnome_env("GNOME", ""));
+        assert!(!is_gnome_env("COSMIC", "gnome"));
+        assert!(is_gnome_env("", "gnome"));
+        assert_eq!(
+            file_uri_to_path("file:///tmp/Bildschirmfoto%20von%202026.png").unwrap(),
+            PathBuf::from("/tmp/Bildschirmfoto von 2026.png")
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/tmp/shot.png").unwrap(),
+            PathBuf::from("/tmp/shot.png")
+        );
+        assert!(file_uri_to_path("file://relative/a.png").is_err());
+        assert!(file_uri_to_path("https://example.com/a.png").is_err());
     }
 }
